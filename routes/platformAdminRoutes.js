@@ -1873,4 +1873,108 @@ router.delete(
   }
 );
 
+/* =========================================
+   PERMANENTLY DELETE TENANT
+   Keeps the existing tenant-management routes unchanged.
+   The request must include the exact tenant slug supplied by
+   the existing Platform Admin tenants.html confirmation flow.
+========================================= */
+
+router.post(
+  "/tenants/:tenantId/delete",
+  async (req, res) => {
+    try {
+      const tenantId = String(req.params.tenantId || "").trim();
+
+      if (!mongoose.Types.ObjectId.isValid(tenantId)) {
+        return res.status(400).json({
+          message: "Invalid tenant ID"
+        });
+      }
+
+      const tenant = await Tenant.findById(tenantId).lean();
+
+      if (!tenant) {
+        return res.status(404).json({
+          message: "Tenant not found"
+        });
+      }
+
+      const expectedSlug = String(tenant.slug || "")
+        .trim()
+        .toLowerCase();
+
+      const confirmSlug = String(req.body?.confirmSlug || "")
+        .trim()
+        .toLowerCase();
+
+      if (!expectedSlug || confirmSlug !== expectedSlug) {
+        return res.status(400).json({
+          message: "Company slug confirmation does not match"
+        });
+      }
+
+      const tenantObjectId = new mongoose.Types.ObjectId(tenantId);
+      const tenantStringId = String(tenantId);
+      const collections = await mongoose.connection.db
+        .listCollections({}, { nameOnly: true })
+        .toArray();
+
+      let deletedRecords = 0;
+      const deletedByCollection = {};
+
+      for (const collectionInfo of collections) {
+        const collectionName = collectionInfo.name;
+
+        // The Tenant document is deleted last, after its dependent data.
+        if (collectionName === Tenant.collection.name) {
+          continue;
+        }
+
+        const collection = mongoose.connection.db.collection(collectionName);
+        const result = await collection.deleteMany({
+          $or: [
+            { tenantId: tenantObjectId },
+            { tenantId: tenantStringId },
+            { tenantKey: tenantStringId }
+          ]
+        });
+
+        if (result.deletedCount > 0) {
+          deletedByCollection[collectionName] = result.deletedCount;
+          deletedRecords += result.deletedCount;
+        }
+      }
+
+      const tenantDeleteResult = await Tenant.deleteOne({ _id: tenantObjectId });
+
+      if (tenantDeleteResult.deletedCount !== 1) {
+        return res.status(500).json({
+          message: "Tenant data cleanup finished, but the tenant record could not be deleted."
+        });
+      }
+
+      return res.json({
+        success: true,
+        message: "Tenant permanently deleted.",
+        tenantId: tenantStringId,
+        tenantName: tenant.name,
+        tenantSlug: expectedSlug,
+        deletedRecords,
+        deletedByCollection
+      });
+
+    } catch (err) {
+      console.error(
+        "PERMANENT TENANT DELETE ERROR:",
+        err
+      );
+
+      return res.status(500).json({
+        message: "Tenant deletion failed. Please check the server logs."
+      });
+    }
+  }
+);
+
 module.exports = router;
